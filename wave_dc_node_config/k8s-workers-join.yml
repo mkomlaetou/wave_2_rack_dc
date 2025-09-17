@@ -1,0 +1,186 @@
+---
+# === Play 1: Gather/issue join materials on master1 ===
+- name: Prepare worker join materials on master1
+  hosts: master1
+  become: true
+  vars:
+    control_plane_endpoint: "10.120.0.254:6443"   # VIP:port
+  tasks:
+    - name: Ensure admin.conf exists (cluster initialized)
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: adminconf
+
+    - name: Fail if control plane not initialized
+      fail:
+        msg: "Control plane not initialized on master1. Run the master init playbook first."
+      when: not adminconf.stat.exists
+
+    - name: Get (or create) a join token
+      shell: |
+        set -e
+        t=$(kubeadm token list --output=json 2>/dev/null | jq -r '.token[]?' | head -n1)
+        if [ -z "$t" ]; then
+          t=$(kubeadm token create)
+        fi
+        echo -n "$t"
+      register: token_cmd
+      changed_when: false
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+
+    - name: Get discovery-token-ca-cert-hash (sha256)
+      shell: |
+        set -e
+        openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt |
+          openssl rsa -pubin -outform der 2>/dev/null |
+          openssl dgst -sha256 -r |
+          awk '{print $1}'
+      register: ca_hash
+      changed_when: false
+
+    - name: Set join facts for workers
+      set_fact:
+        worker_join_token: "{{ token_cmd.stdout }}"
+        worker_join_hash: "sha256:{{ ca_hash.stdout }}"
+        worker_join_endpoint: "{{ control_plane_endpoint }}"
+      cacheable: true
+
+# === Play 2: Bootstrap workers and join ===
+- name: Bootstrap Kubernetes workers and join cluster
+  hosts: k8s_workers
+  become: true
+
+  vars:
+    _arch_map:
+      x86_64: amd64
+      aarch64: arm64
+    repo_arch: "{{ _arch_map[ansible_architecture] | default('amd64') }}"
+
+  pre_tasks:
+    - name: Set hostname
+      hostname:
+        name: "{{ node_hostname }}"
+
+  tasks:
+    - name: Disable swap
+      command: swapoff -a
+      when: ansible_swaptotal_mb | int > 0
+      changed_when: true
+
+    - name: Comment swap in fstab
+      replace:
+        path: /etc/fstab
+        regexp: '(^[^#].*\s+swap\s+.*$)'
+        replace: '# \1'
+
+    - name: Kernel modules
+      copy:
+        dest: /etc/modules-load.d/k8s-modules.conf
+        mode: '0644'
+        content: |
+          br_netfilter
+          overlay
+
+    - name: Load modules
+      community.general.modprobe:
+        name: "{{ item }}"
+        state: present
+      loop: [overlay, br_netfilter]
+
+    - name: Sysctl for Kubernetes
+      copy:
+        dest: /etc/sysctl.d/k8s.conf
+        mode: '0644'
+        content: |
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.bridge.bridge-nf-call-iptables = 1
+          net.ipv4.ip_forward = 1
+
+    - name: Reload sysctl
+      command: sysctl --system
+      changed_when: true
+
+    - name: Install deps
+      apt:
+        name:
+          - curl
+          - gnupg2
+          - software-properties-common
+          - apt-transport-https
+          - ca-certificates
+        state: present
+        update_cache: yes
+
+    - name: Add Docker GPG
+      get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/trusted.gpg.d/docker.gpg
+        mode: '0644'
+
+    - name: Add Docker repo
+      apt_repository:
+        repo: "deb [arch={{ repo_arch }}] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+
+    - name: Install containerd
+      apt:
+        name: containerd.io
+        state: present
+        update_cache: yes
+
+    - name: Configure containerd (systemd cgroup)
+      shell: |
+        mkdir -p /etc/containerd
+        containerd config default > /etc/containerd/config.toml
+        sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+
+    - name: Restart containerd
+      systemd:
+        name: containerd
+        state: restarted
+        enabled: true
+
+    - name: Add Kubernetes apt key
+      apt_key:
+        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+        state: present
+
+    - name: Add Kubernetes repo
+      apt_repository:
+        repo: "deb http://apt.kubernetes.io/ kubernetes-xenial main"
+        state: present
+        filename: kubernetes
+
+    - name: Install kubelet, kubeadm, kubectl
+      apt:
+        name: [kubelet, kubeadm, kubectl]
+        state: present
+        update_cache: yes
+
+    - name: Hold kube packages
+      shell: apt-mark hold kubelet kubeadm kubectl
+      args: { warn: false }
+      changed_when: false
+
+    - name: Check kubelet.conf
+      stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: Join cluster
+      command: >
+        kubeadm join {{ hostvars['master1'].worker_join_endpoint }}
+        --token {{ hostvars['master1'].worker_join_token }}
+        --discovery-token-ca-cert-hash {{ hostvars['master1'].worker_join_hash }}
+      when: not kubelet_conf.stat.exists
+      register: join_out
+      changed_when: true
+
+    - name: Show join result
+      debug:
+        var: join_out.stdout_lines
+      when: join_out is defined

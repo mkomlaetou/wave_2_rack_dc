@@ -1,0 +1,259 @@
+---
+# Play 1: Prepare certs on master1 and add etcd VM as a member
+- name: Prepare etcd VM certs and membership on master1
+  hosts: master1
+  become: true
+  vars:
+    etcd_vm_host: "etcd-vm"                   # inventory name
+    etcd_vm_ip: "{{ hostvars[etcd_vm_host].etcd_ip }}"
+  tasks:
+    - name: Ensure cluster is initialized
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: adminconf
+
+    - name: Fail if control plane is not initialized
+      fail:
+        msg: "Control plane not initialized on master1. Run master init first."
+      when: not adminconf.stat.exists
+
+    - name: Ensure openssl is installed
+      apt:
+        name: openssl
+        state: present
+        update_cache: yes
+
+    - name: Generate VM key
+      command: "openssl genrsa -out /tmp/etcd-vm.key 2048"
+      args: { creates: "/tmp/etcd-vm.key" }
+
+    - name: Generate VM CSR
+      command: >
+        openssl req -new -key /tmp/etcd-vm.key -subj /CN=etcd-vm
+        -out /tmp/etcd-vm.csr
+      args: { creates: "/tmp/etcd-vm.csr" }
+
+    - name: Create x509 extensions for SANs
+      copy:
+        dest: /tmp/etcd-vm.ext
+        mode: "0644"
+        content: |
+          keyUsage = critical, digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth, clientAuth
+          subjectAltName = @alt_names
+          [alt_names]
+          DNS.1 = etcd-vm
+          IP.1 = {{ etcd_vm_ip }}
+          IP.2 = 127.0.0.1
+
+    - name: Sign VM cert with etcd CA
+      command: >
+        openssl x509 -req -in /tmp/etcd-vm.csr
+        -CA /etc/kubernetes/pki/etcd/ca.crt
+        -CAkey /etc/kubernetes/pki/etcd/ca.key -CAcreateserial
+        -out /tmp/etcd-vm.crt -days 3650 -extfile /tmp/etcd-vm.ext
+      args:
+        creates: /tmp/etcd-vm.crt
+
+    - name: Add etcd VM as a cluster member (ignore if exists)
+      shell: |
+        set -e
+        POD=$(kubectl -n kube-system get pods -o name | grep '^pod/etcd-' | sed 's#pod/##' | head -n1)
+        kubectl -n kube-system exec "$POD" --           etcdctl --endpoints=https://127.0.0.1:2379           --cacert=/etc/kubernetes/pki/etcd/ca.crt           --cert=/etc/kubernetes/pki/etcd/peer.crt           --key=/etc/kubernetes/pki/etcd/peer.key           member add etcd-vm --peer-urls=https://{{ etcd_vm_ip }}:2380 || true
+      register: member_add
+      changed_when: false
+
+    - name: Build ETCD_INITIAL_CLUSTER from current membership
+      shell: |
+        POD=$(kubectl -n kube-system get pods -o name | grep '^pod/etcd-' | sed 's#pod/##' | head -n1)
+        kubectl -n kube-system exec "$POD" --           etcdctl --endpoints=https://127.0.0.1:2379           --cacert=/etc/kubernetes/pki/etcd/ca.crt           --cert=/etc/kubernetes/pki/etcd/peer.crt           --key=/etc/kubernetes/pki/etcd/peer.key           member list | awk -F'[ ,]+' '
+            {
+              for(i=1;i<=NF;i++){
+                if($i ~ /^etcd/ && index($i,"=")>0){ split($i,a,"="); n=a[1]; }
+                if($i ~ /^peerURLs=/){ split($i,a,"="); url=a[2]; }
+              }
+              if(n!="" && url!=""){ print n"="url; }
+              n=""; url="";
+            }' | paste -sd, -
+      register: initial_cluster_str
+      changed_when: false
+
+    - name: Slurp CA cert
+      slurp:
+        src: /etc/kubernetes/pki/etcd/ca.crt
+      register: ca_crt
+
+    - name: Slurp VM cert
+      slurp:
+        src: /tmp/etcd-vm.crt
+      register: vm_crt
+
+    - name: Slurp VM key
+      slurp:
+        src: /tmp/etcd-vm.key
+      register: vm_key
+
+    - name: Set facts for VM deployment
+      set_fact:
+        etcd_initial_cluster: "{{ initial_cluster_str.stdout }}"
+        etcd_vm_ca_b64: "{{ ca_crt.content }}"
+        etcd_vm_crt_b64: "{{ vm_crt.content }}"
+        etcd_vm_key_b64: "{{ vm_key.content }}"
+      cacheable: true
+
+# Play 2: Install etcd on the VM and start service
+- name: Install etcd-only quorum member on VM
+  hosts: etcd_vm
+  become: true
+  vars:
+    etcd_version: "{{ hostvars[inventory_hostname].etcd_version | default('v3.5.15') }}"
+    etcd_ip: "{{ hostvars[inventory_hostname].etcd_ip }}"
+    etcd_name: "{{ hostvars[inventory_hostname].etcd_name | default('etcd-vm') }}"
+    etcd_bin_url: "https://github.com/etcd-io/etcd/releases/download/{{ etcd_version }}/etcd-{{ etcd_version }}-linux-amd64.tar.gz"
+    etcd_initial_cluster: "{{ hostvars['master1'].etcd_initial_cluster }}"
+  tasks:
+    - name: Ensure deps present
+      apt:
+        name: [curl, tar, wget, ufw]
+        state: present
+        update_cache: yes
+
+    - name: Download etcd
+      get_url:
+        url: "{{ etcd_bin_url }}"
+        dest: /tmp/etcd.tgz
+        mode: "0644"
+
+    - name: Unpack etcd
+      unarchive:
+        src: /tmp/etcd.tgz
+        dest: /tmp
+        remote_src: true
+
+    - name: Install etcd binaries
+      copy:
+        src: "/tmp/etcd-{{ etcd_version }}-linux-amd64/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        mode: "0755"
+      loop: [etcd, etcdctl]
+
+    - name: Create directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/etcd/pki
+        - /var/lib/etcd
+
+    - name: Write CA cert
+      copy:
+        content: "{{ hostvars['master1'].etcd_vm_ca_b64 | b64decode }}"
+        dest: /etc/etcd/pki/ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write server cert
+      copy:
+        content: "{{ hostvars['master1'].etcd_vm_crt_b64 | b64decode }}"
+        dest: /etc/etcd/pki/server.crt
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write server key
+      copy:
+        content: "{{ hostvars['master1'].etcd_vm_key_b64 | b64decode }}"
+        dest: /etc/etcd/pki/server.key
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Create systemd unit
+      copy:
+        dest: /etc/systemd/system/etcd.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=External etcd member (quorum-only)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=notify
+          User=root
+          ExecStart=/usr/local/bin/etcd             --name={{ etcd_name }}             --data-dir=/var/lib/etcd             --listen-client-urls=https://0.0.0.0:2379             --advertise-client-urls=https://{{ etcd_ip }}:2379             --listen-peer-urls=https://0.0.0.0:2380             --initial-advertise-peer-urls=https://{{ etcd_ip }}:2380             --initial-cluster-state=existing             --initial-cluster="{{ etcd_initial_cluster }}"             --cert-file=/etc/etcd/pki/server.crt             --key-file=/etc/etcd/pki/server.key             --trusted-ca-file=/etc/etcd/pki/ca.crt             --peer-cert-file=/etc/etcd/pki/server.crt             --peer-key-file=/etc/etcd/pki/server.key             --peer-trusted-ca-file=/etc/etcd/pki/ca.crt
+          Restart=always
+          RestartSec=10
+          LimitNOFILE=40000
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          ProtectControlGroups=true
+          ProtectKernelTunables=true
+          ProtectKernelModules=true
+          ReadWritePaths=/var/lib/etcd /etc/etcd
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Reload systemd
+      systemd:
+        daemon_reload: true
+
+    - name: Enable & start etcd
+      systemd:
+        name: etcd
+        enabled: true
+        state: started
+
+    - name: Lock down UFW (allow only masters)
+      ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Allow SSH from masters (optional)
+      ufw:
+        rule: allow
+        proto: tcp
+        port: "22"
+        src: 10.120.0.10
+
+    - name: Allow SSH from master2 (optional)
+      ufw:
+        rule: allow
+        proto: tcp
+        port: "22"
+        src: 10.120.0.11
+
+    - name: Allow etcd client 2379 from masters
+      ufw:
+        rule: allow
+        proto: tcp
+        port: "2379"
+        src: "{{ item }}"
+      loop: ["10.120.0.10", "10.120.0.11"]
+
+    - name: Allow etcd peer 2380 from masters
+      ufw:
+        rule: allow
+        proto: tcp
+        port: "2380"
+        src: "{{ item }}"
+      loop: ["10.120.0.10", "10.120.0.11"]
+
+    - name: Verify endpoint status (local)
+      command: >
+        etcdctl --endpoints=https://127.0.0.1:2379
+        --cacert=/etc/etcd/pki/ca.crt
+        --cert=/etc/etcd/pki/server.crt
+        --key=/etc/etcd/pki/server.key
+        endpoint status --write-out=table
+      register: ep_status
+      changed_when: false
+
+    - debug:
+        var: ep_status.stdout_lines

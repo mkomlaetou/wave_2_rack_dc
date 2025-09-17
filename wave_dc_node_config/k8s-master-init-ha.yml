@@ -1,0 +1,228 @@
+---
+- name: Bootstrap Kubernetes masters with containerd + kubeadm (HA)
+  hosts: k8s_masters
+  become: true
+
+  vars:
+    control_plane_endpoint: "10.120.0.254:6443"   # API VIP:port
+    kubernetes_version: ""                       # e.g. "1.30.3-00" or leave blank
+    calico_manifest_url: "https://docs.projectcalico.org/manifests/calico.yaml"
+
+    _arch_map:
+      x86_64: amd64
+      aarch64: arm64
+    repo_arch: "{{ _arch_map[ansible_architecture] | default('amd64') }}"
+
+  pre_tasks:
+    - name: Set hostname
+      ansible.builtin.hostname:
+        name: "{{ node_hostname }}"
+
+  tasks:
+    - name: Disable swap immediately
+      ansible.builtin.command: swapoff -a
+      when: ansible_swaptotal_mb | int > 0
+      changed_when: true
+
+    - name: Comment out swap entries in /etc/fstab
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '(^[^#].*\s+swap\s+.*$)'
+        replace: '# \1'
+
+    - name: Ensure kernel modules file
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s-modules.conf
+        mode: '0644'
+        content: |
+          br_netfilter
+          overlay
+
+    - name: Load required modules
+      community.general.modprobe:
+        name: "{{ item }}"
+        state: present
+      loop: [overlay, br_netfilter]
+
+    - name: Apply Kubernetes sysctl
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/k8s.conf
+        mode: '0644'
+        content: |
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.bridge.bridge-nf-call-iptables = 1
+          net.ipv4.ip_forward = 1
+
+    - name: Reload sysctl
+      ansible.builtin.command: sysctl --system
+      changed_when: true
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg2
+          - software-properties-common
+          - apt-transport-https
+          - ca-certificates
+        state: present
+        update_cache: yes
+
+    - name: Add Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/trusted.gpg.d/docker.gpg
+        mode: '0644'
+
+    - name: Add Docker apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch={{ repo_arch }}] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+
+    - name: Install containerd
+      ansible.builtin.apt:
+        name: containerd.io
+        state: present
+        update_cache: yes
+
+    - name: Configure containerd (systemd cgroup)
+      ansible.builtin.shell: |
+        mkdir -p /etc/containerd
+        containerd config default > /etc/containerd/config.toml
+        sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+
+    - name: Restart & enable containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+        enabled: true
+
+    - name: Add Kubernetes apt key
+      ansible.builtin.apt_key:
+        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+        state: present
+
+    - name: Add Kubernetes apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb http://apt.kubernetes.io/ kubernetes-xenial main"
+        state: present
+        filename: kubernetes
+
+    - name: Install kubelet, kubeadm, kubectl
+      ansible.builtin.apt:
+        name:
+          - "kubelet{{ ('=' + kubernetes_version) if kubernetes_version | length > 0 else '' }}"
+          - "kubeadm{{ ('=' + kubernetes_version) if kubernetes_version | length > 0 else '' }}"
+          - "kubectl{{ ('=' + kubernetes_version) if kubernetes_version | length > 0 else '' }}"
+        state: present
+        update_cache: yes
+
+    - name: Hold kube* packages
+      ansible.builtin.shell: apt-mark hold kubelet kubeadm kubectl
+      args: { warn: false }
+      changed_when: false
+
+    - name: Check if admin.conf exists
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: adminconf
+
+    - name: kubeadm init (master1 only, first run)
+      ansible.builtin.command: >
+        kubeadm init --control-plane-endpoint={{ control_plane_endpoint }} --upload-certs
+      when: inventory_hostname == "master1" and not adminconf.stat.exists
+      register: kubeadm_init
+      changed_when: true
+
+    - name: Show kubeadm init output (master1)
+      ansible.builtin.debug:
+        var: kubeadm_init.stdout_lines
+      when: inventory_hostname == "master1" and kubeadm_init is defined
+
+    - name: Set up kubeconfig for ansible user
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ ansible_env.HOME }}/.kube/config"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0600'
+        remote_src: true
+      when: adminconf.stat.exists
+
+    - name: Get worker join command (master1)
+      ansible.builtin.shell: kubeadm token create --print-join-command
+      register: worker_join_cmd_raw
+      changed_when: false
+      when: inventory_hostname == "master1" and adminconf.stat.exists
+
+    - name: Parse token and discovery hash (master1)
+      ansible.builtin.set_fact:
+        k8s_join_token: "{{ worker_join_cmd_raw.stdout.split()[3] | default('') }}"
+        k8s_join_hash: "{{ worker_join_cmd_raw.stdout.split() | select('search','sha256') | list | first | default('') | regex_replace('^.*sha256:','sha256:') }}"
+      when: inventory_hostname == "master1" and worker_join_cmd_raw is defined
+
+    - name: Generate cert key for control-plane join (master1)
+      ansible.builtin.shell: kubeadm certs certificate-key
+      register: cert_key_raw
+      changed_when: false
+      when: inventory_hostname == "master1" and adminconf.stat.exists
+
+    - name: Upload certs with key (master1)
+      ansible.builtin.shell: kubeadm init phase upload-certs --upload-certs --certificate-key {{ cert_key_raw.stdout }}
+      register: upload_out
+      changed_when: false
+      when: inventory_hostname == "master1" and cert_key_raw is defined
+
+    - name: Expose join facts to all hosts (run on master1)
+      ansible.builtin.set_fact:
+        cp_join_token: "{{ k8s_join_token }}"
+        cp_join_hash: "{{ k8s_join_hash }}"
+        cp_cert_key: "{{ cert_key_raw.stdout }}"
+      when: inventory_hostname == "master1"
+      run_once: true
+
+    - name: Join master2 to control-plane (only if not initialized)
+      ansible.builtin.command: >
+        kubeadm join {{ control_plane_endpoint }}
+        --token {{ hostvars['master1'].cp_join_token }}
+        --discovery-token-ca-cert-hash {{ hostvars['master1'].cp_join_hash }}
+        --control-plane
+        --certificate-key {{ hostvars['master1'].cp_cert_key }}
+      when:
+        - inventory_hostname == "master2"
+        - not adminconf.stat.exists
+        - hostvars['master1'].cp_join_token is defined
+        - hostvars['master1'].cp_join_hash is defined
+        - hostvars['master1'].cp_cert_key is defined
+      register: cp_join_out
+      changed_when: true
+
+    - name: Show control-plane join output (master2)
+      ansible.builtin.debug:
+        var: cp_join_out.stdout_lines
+      when: inventory_hostname == "master2" and cp_join_out is defined
+
+    - name: Check calico presence (master1)
+      ansible.builtin.shell: "kubectl -n kube-system get ds calico-node -o name"
+      register: calico_check
+      changed_when: false
+      failed_when: false
+      become: false
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      when: inventory_hostname == "master1" and adminconf.stat.exists
+
+    - name: Apply Calico (master1)
+      ansible.builtin.shell: "kubectl apply -f {{ calico_manifest_url }}"
+      become: false
+      environment:
+        KUBECONFIG: "{{ ansible_env.HOME }}/.kube/config"
+      when: inventory_hostname == "master1" and (calico_check.rc | default(1)) != 0
+
+    - name: Show worker join command (master1)
+      ansible.builtin.debug:
+        msg: "{{ worker_join_cmd_raw.stdout }}"
+      when: inventory_hostname == "master1" and worker_join_cmd_raw is defined and (worker_join_cmd_raw.stdout | length > 0)
